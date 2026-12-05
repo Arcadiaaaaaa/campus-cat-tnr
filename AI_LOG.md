@@ -46,3 +46,18 @@
 ### 2. 修改文件清单
 - `AI_LOG.md`：追加会话 2 操作记录。
 
+---
+
+## 会话 3（2026-12-05：切换为公开仓库并配置 PR 审核保护）
+
+### 1. 本次会话工作
+- 将 GitHub 仓库 `Arcadiaaaaaa/campus-cat-tnr` 可见性从 `private` 切换为 `public`（方便组员免邀请直接 Fork 协作），并启用合并后自动删除分支及允许更新分支选项。
+- 新增 `.github/CODEOWNERS`（`* @Arcadiaaaaaa`），并在 `README.md` 补充 Fork + Pull Request 协作流程说明。
+- 配置 `main` 分支保护规则：外部/组员提交需通过 PR 并经 1 名 Code Owner（`@Arcadiaaaaaa`）审核通过（开启 `dismiss_stale_reviews: true`、`require_code_owner_reviews: true`，设置 `enforce_admins: false` 避免管理员自审死锁，并禁用强制推送 `allow_force_pushes: false` 与删除分支 `allow_deletions: false`）。
+
+### 2. 修改文件清单
+- `.github/CODEOWNERS`：设置默认全文件代码所有者为 `@Arcadiaaaaaa`。
+- `README.md`：新增第 5 节“组员协作流程（Fork + Pull Request）”。
+- `AI_LOG.md`：追加会话 3 操作记录。
+
+

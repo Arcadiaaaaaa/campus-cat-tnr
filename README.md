@@ -61,3 +61,12 @@ pip install -r requirements.txt
 - `fig5_tornado.png`：第 7 节关键参数 $\pm 20\%$ 龙卷风灵敏度图
 - `fig6_monte_carlo.png`：第 7 节蒙特卡洛 90% 区间带与 $s^*$ 抽样分布图
 - `summary_metrics.csv` / `summary_report.txt`：第 5 年与第 10 年关键结果及特征值核验表
+
+## 5. 组员协作流程（Fork + Pull Request）
+
+本仓库为公开仓库，组员无需等待协作者邀请，直接通过 **Fork + Pull Request** 提交改动，由 `@Arcadiaaaaaa` 审核后合入 `main`：
+
+1. 打开 https://github.com/Arcadiaaaaaa/campus-cat-tnr ，点击右上角 **Fork** 到个人账号并 `git clone` 到本地。
+2. 修改后先在本地运行 `.venv/bin/pytest -q` 确保测试全部通过，并按规格第 9 节更新 `AI_LOG.md`。
+3. `git push` 到自己的 Fork 仓库，在 GitHub 点击 **Contribute → Open pull request** 提交到本仓库 `main` 分支，由 `@Arcadiaaaaaa` 审核合并。
+
