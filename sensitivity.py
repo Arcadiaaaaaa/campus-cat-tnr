@@ -10,6 +10,8 @@ from model import critical_sterilization_rate, numerical_critical_s, simulate
 
 
 PROBABILITY_PARAMS = {"g0", "p_A", "p_S"}
+# 存活率统一上限：避免上浮至 1.0（零死亡率）造成边界畸变；龙卷风与蒙特卡洛共用同一常量
+PROBABILITY_CAP = 0.99
 TORNADO_PARAM_ORDER = ("F", "g0", "p_A", "p_S", "Kc", "I")
 PARAM_CN_LABELS = {
     "F": "繁殖率 F",
@@ -17,13 +19,16 @@ PARAM_CN_LABELS = {
     "p_A": "可育成猫存活率 p_A",
     "p_S": "绝育成猫存活率 p_S",
     "Kc": "容纳量参数 Kc",
-    "I": "年迁入成猫数 I",
+    "I": "年迁入雌成猫数 I",
 }
 
 
-def _clamp_param(name: str, value: float) -> float:
+def _clamp_param(name: str, value: float, base: float | None = None) -> float:
     if name in PROBABILITY_PARAMS:
-        return float(np.clip(value, 0.0, 1.0))
+        # 上限 PROBABILITY_CAP；若基线本身已超过上限，则上限放宽到基线，
+        # 保证“上调”端点不会反而低于基线（柱子方向不颠倒，此时上调侧摆幅为 0）
+        cap = PROBABILITY_CAP if base is None else max(PROBABILITY_CAP, float(base))
+        return float(np.clip(value, 0.0, cap))
     if name == "Kc":
         return float(max(1e-6, value))
     return float(max(0.0, value))
@@ -42,13 +47,15 @@ def tornado_analysis(
     s_eval: float | None = None,
     I_alt_high: float | None = None,
 ) -> dict[str, Any]:
-    """对 F, g0, p_A, p_S, Kc, I 各上下浮动 ±20%，计算对 s* 与第 T 年猫数的影响。
+    """对非零基线参数各上下浮动 ±delta（默认 ±20%），计算对 s*、s*_num 与 N(T) 的影响。
 
-    边界处理约定：
-        1. 存活率参数 g0, p_A, p_S 上浮后截断至 [0, 1]。
-        2. 若基线 I = 0 且提供了 I_alt_high（参数表高档迁入），则用 [0, I_alt_high] 展示迁入敏感性；
-           否则按 0 * (1 ± 20%) = 0 计算。
-        3. 第 T 年猫数默认在基线解析临界绝育比例 s_eval = s*_base 下评估（亦可指定 s_eval=0）。
+    说明：
+        1. 存活率参数 g0, p_A, p_S 上浮后截断至 [0, PROBABILITY_CAP=0.99]（基线已超过时上限放宽到基线）。
+        2. 当基线 I = 0 时，不把 0→I_alt_high 混入 ±20% 龙卷风排序（不同扰动尺度不可混排），
+           而是单独记录在 immigration_shift 中供报告参考。
+        3. 若某端点仅靠绝育无法压回 N0（numerical_critical_s 返回 None），如实保留 None
+           并标记 infeasible_* = True，绝不静默伪造为 1.0。
+        4. 第 T 年雌猫数默认在基线数值临界比例 s_eval = base_s_num 下评估（若无解则退回 base_s_ana）。
     """
     base_params = {
         "F": float(F),
@@ -60,12 +67,25 @@ def tornado_analysis(
     }
 
     base_s_ana = critical_sterilization_rate(F=F, g0=g0, p_A=p_A)["s_star"]
-    s_policy = float(base_s_ana if s_eval is None else s_eval)
-
-    base_s_num_raw = numerical_critical_s(
+    base_s_num = numerical_critical_s(
         F=F, g0=g0, p_A=p_A, p_S=p_S, N0=N0, T=T, I=I, Kc=Kc
     )
-    base_s_num = 1.0 if base_s_num_raw is None else float(base_s_num_raw)
+    if s_eval is not None:
+        s_policy = float(s_eval)
+    else:
+        s_policy = float(base_s_num if base_s_num is not None else base_s_ana)
+
+    def _eval_case(p: dict[str, float]) -> tuple[float, float | None, float]:
+        s_ana = critical_sterilization_rate(F=p["F"], g0=p["g0"], p_A=p["p_A"])["s_star"]
+        s_num = numerical_critical_s(
+            F=p["F"], g0=p["g0"], p_A=p["p_A"], p_S=p["p_S"],
+            N0=N0, T=T, I=p["I"], Kc=p["Kc"],
+        )
+        n_end = simulate(
+            F=p["F"], g0=p["g0"], p_A=p["p_A"], p_S=p["p_S"],
+            N0=N0, T=T, s=s_policy, I=p["I"], Kc=p["Kc"],
+        ).N[-1]
+        return float(s_ana), s_num, float(n_end)
 
     base_N_T = simulate(
         F=F, g0=g0, p_A=p_A, p_S=p_S, N0=N0, T=T, s=s_policy, I=I, Kc=Kc
@@ -77,69 +97,16 @@ def tornado_analysis(
 
     for sym in TORNADO_PARAM_ORDER:
         bval = base_params[sym]
-        if sym == "I" and bval == 0.0 and I_alt_high is not None and I_alt_high > 0.0:
-            low_in, high_in = 0.0, float(I_alt_high)
-            label = f"{PARAM_CN_LABELS[sym]} (0→{I_alt_high:g})"
-        else:
-            low_in = _clamp_param(sym, bval * (1.0 - delta))
-            high_in = _clamp_param(sym, bval * (1.0 + delta))
-            label = PARAM_CN_LABELS[sym]
+        if sym == "I" and bval == 0.0:
+            # 基线 I=0 时 ±20% 恒为 0，不混入龙卷风排序
+            continue
 
-        p_low = dict(base_params, **{sym: low_in})
-        p_high = dict(base_params, **{sym: high_in})
+        low_in = _clamp_param(sym, bval * (1.0 - delta), bval)
+        high_in = _clamp_param(sym, bval * (1.0 + delta), bval)
+        label = PARAM_CN_LABELS[sym]
 
-        s_ana_lo = critical_sterilization_rate(
-            F=p_low["F"], g0=p_low["g0"], p_A=p_low["p_A"]
-        )["s_star"]
-        s_ana_hi = critical_sterilization_rate(
-            F=p_high["F"], g0=p_high["g0"], p_A=p_high["p_A"]
-        )["s_star"]
-
-        s_num_lo_raw = numerical_critical_s(
-            F=p_low["F"],
-            g0=p_low["g0"],
-            p_A=p_low["p_A"],
-            p_S=p_low["p_S"],
-            N0=N0,
-            T=T,
-            I=p_low["I"],
-            Kc=p_low["Kc"],
-        )
-        s_num_hi_raw = numerical_critical_s(
-            F=p_high["F"],
-            g0=p_high["g0"],
-            p_A=p_high["p_A"],
-            p_S=p_high["p_S"],
-            N0=N0,
-            T=T,
-            I=p_high["I"],
-            Kc=p_high["Kc"],
-        )
-        s_num_lo = 1.0 if s_num_lo_raw is None else float(s_num_lo_raw)
-        s_num_hi = 1.0 if s_num_hi_raw is None else float(s_num_hi_raw)
-
-        N_lo = simulate(
-            F=p_low["F"],
-            g0=p_low["g0"],
-            p_A=p_low["p_A"],
-            p_S=p_low["p_S"],
-            N0=N0,
-            T=T,
-            s=s_policy,
-            I=p_low["I"],
-            Kc=p_low["Kc"],
-        ).N[-1]
-        N_hi = simulate(
-            F=p_high["F"],
-            g0=p_high["g0"],
-            p_A=p_high["p_A"],
-            p_S=p_high["p_S"],
-            N0=N0,
-            T=T,
-            s=s_policy,
-            I=p_high["I"],
-            Kc=p_high["Kc"],
-        ).N[-1]
+        s_ana_lo, s_num_lo, n_lo = _eval_case(dict(base_params, **{sym: low_in}))
+        s_ana_hi, s_num_hi, n_hi = _eval_case(dict(base_params, **{sym: high_in}))
 
         records_s_ana.append(
             {
@@ -147,20 +114,24 @@ def tornado_analysis(
                 "label": label,
                 "input_low": low_in,
                 "input_high": high_in,
-                "out_at_low": float(s_ana_lo),
-                "out_at_high": float(s_ana_hi),
-                "swing": float(abs(s_ana_hi - s_ana_lo)),
+                "out_at_low": s_ana_lo,
+                "out_at_high": s_ana_hi,
+                "swing": abs(s_ana_hi - s_ana_lo),
             }
         )
+        s_num_lo_sort = 1.0 if s_num_lo is None else s_num_lo
+        s_num_hi_sort = 1.0 if s_num_hi is None else s_num_hi
         records_s_num.append(
             {
                 "symbol": sym,
                 "label": label,
                 "input_low": low_in,
                 "input_high": high_in,
-                "out_at_low": float(s_num_lo),
-                "out_at_high": float(s_num_hi),
-                "swing": float(abs(s_num_hi - s_num_lo)),
+                "out_at_low": s_num_lo,
+                "out_at_high": s_num_hi,
+                "infeasible_low": s_num_lo is None,
+                "infeasible_high": s_num_hi is None,
+                "swing": abs(s_num_hi_sort - s_num_lo_sort),
             }
         )
         records_N_T.append(
@@ -169,11 +140,22 @@ def tornado_analysis(
                 "label": label,
                 "input_low": low_in,
                 "input_high": high_in,
-                "out_at_low": float(N_lo),
-                "out_at_high": float(N_hi),
-                "swing": float(abs(N_hi - N_lo)),
+                "out_at_low": n_lo,
+                "out_at_high": n_hi,
+                "swing": abs(n_hi - n_lo),
             }
         )
+
+    # 若基线 I=0 且给定高档迁入值，单独记录迁入情景跳变（不与 ±20% 混排）
+    immigration_shift: dict[str, Any] | None = None
+    if I == 0.0 and I_alt_high is not None and I_alt_high > 0.0:
+        _, s_num_hi, n_hi = _eval_case(dict(base_params, I=float(I_alt_high)))
+        immigration_shift = {
+            "I_high": float(I_alt_high),
+            "s_num_at_high": s_num_hi,
+            "infeasible_at_high": s_num_hi is None,
+            "N_T_at_high": n_hi,
+        }
 
     records_s_ana.sort(key=lambda r: r["swing"])
     records_s_num.sort(key=lambda r: r["swing"])
@@ -182,11 +164,12 @@ def tornado_analysis(
     return {
         "s_policy": s_policy,
         "base_s_analytical": float(base_s_ana),
-        "base_s_numerical": float(base_s_num),
+        "base_s_numerical": base_s_num,
         "base_N_T": float(base_N_T),
         "s_analytical_bars": records_s_ana,
         "s_numerical_bars": records_s_num,
         "N_T_bars": records_N_T,
+        "immigration_shift": immigration_shift,
     }
 
 
@@ -225,6 +208,8 @@ def monte_carlo_analysis(
             raise KeyError(f"蒙特卡洛缺少参数 '{key}' 的抽样区间或固定值")
 
         if key in PROBABILITY_PARAMS:
+            # 存活率上限（PROBABILITY_CAP）由调用方在构造 param_ranges 时统一施加（见 main._extract_mc_ranges）；
+            # 此处仅保证落在概率合法域 [0, 1] 内
             arr = np.clip(arr, 0.0, 1.0)
         draws[key] = arr
 

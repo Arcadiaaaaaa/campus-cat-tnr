@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -22,6 +23,19 @@ import numpy as np
 
 PLACEHOLDERS = {"", "MISSING", "TODO", "NA", "N/A", "NAN", "NONE"}
 DECISION_SYMBOLS = {"s", "a", "φ", "phi"}
+
+# 跨模块共享的建模口径常量（单一定义处；optimize / main / 测试均由此引用，避免各处默认值漂移）
+DEFAULT_SEX_COST_SCALE = 2.0  # 雌猫口径 -> 全种群成本：按 1:1 性别比乘 2
+DEFAULT_S_MAX = 0.85  # 年绝育比例现实可行上界
+DEFAULT_A_MAX = 0.50  # 幼猫年领养比例现实可行上界
+DEFAULT_PHI_MAX = 0.80  # 限制投喂强度现实可行上界
+DEFAULT_GRID_STEP = 0.05  # 决策网格搜索默认步长
+MANIFEST_NAME = "run_manifest.json"  # main.py 成功运行后写入 outputs/，供下游（如 build_ppt.py）校验结果来源
+
+
+def params_sha256(csv_path: str | Path) -> str:
+    """params.csv 原始字节的 SHA-256；用于确认 outputs/ 中的结果确由当前参数表产生。"""
+    return hashlib.sha256(Path(csv_path).read_bytes()).hexdigest()
 
 
 class ParameterMissingWarning(UserWarning):
@@ -133,6 +147,10 @@ def load_params(csv_path: str | Path = "params.csv") -> ParamTable:
             baseline = _parse_optional_float(row.get("基线值"), symbol, "基线值")
             low = _parse_optional_float(row.get("低值"), symbol, "低值")
             high = _parse_optional_float(row.get("高值"), symbol, "高值")
+            if low is not None and high is not None and low > high:
+                raise ValueError(
+                    f"params.csv 中参数 '{symbol}' 的低值 ({low}) 大于高值 ({high})"
+                )
 
             entries[symbol] = ParamEntry(
                 symbol=symbol,
@@ -188,6 +206,10 @@ def _validate_probabilities_and_rates(
     phi: float = 0.0,
     N0: float = 0.0,
     I: float = 0.0,
+    c_T: float = 0.0,
+    c_a: float = 0.0,
+    c_f: float = 0.0,
+    sex_cost_scale: float = DEFAULT_SEX_COST_SCALE,
 ) -> None:
     if F < 0.0:
         raise ValueError(f"繁殖参数 F 不能为负: {F}")
@@ -207,6 +229,10 @@ def _validate_probabilities_and_rates(
         raise ValueError(f"初始种群数 N0 不能为负: {N0}")
     if I < 0.0:
         raise ValueError(f"年迁入成猫数 I 不能为负: {I}")
+    if c_T < 0.0 or c_a < 0.0 or c_f < 0.0:
+        raise ValueError(f"成本参数不能为负: c_T={c_T}, c_a={c_a}, c_f={c_f}")
+    if sex_cost_scale <= 0.0:
+        raise ValueError(f"两性成本折算系数 sex_cost_scale 必须为正: {sex_cost_scale}")
 
 
 def transition_matrix(F: float, g: float, p_A: float, s: float) -> np.ndarray:
@@ -365,21 +391,36 @@ def simulate(
     c_T: float = 1.0,
     c_a: float = 0.0,
     c_f: float = 0.0,
+    sex_cost_scale: float = DEFAULT_SEX_COST_SCALE,
 ) -> SimulationResult:
     """通用种群动力学与干预模拟（涵盖规格 2.2、4.1–4.4 及第 6 节成本计算）。
 
-    方程：
+    方程（雌猫口径，当年新绝育个体首年按 p_A 存活）：
         K(t+1) = F * (1 - s) * A(t)
         A(t+1) = g(N(t); φ) * (1 - a) * K(t) + p_A * (1 - s) * A(t) + I
         S(t+1) = p_A * s * A(t) + p_S * S(t)
-    年成本（相对单位）：
-        Cost(t) = c_T * (s * A(t)) + c_a * (a * K(t)) + c_f * φ
+    年成本（全校园统一量纲，默认 sex_cost_scale = DEFAULT_SEX_COST_SCALE（2.0）按 1:1 性别比覆盖公猫）：
+        Cost(t) = sex_cost_scale * (c_T * s * A(t) + c_a * a * K(t)) + c_f * φ
     """
     _validate_probabilities_and_rates(
-        F=F, g0=g0, p_A=p_A, p_S=p_S, s=s, a=a, phi=phi, N0=N0, I=I
+        F=F,
+        g0=g0,
+        p_A=p_A,
+        p_S=p_S,
+        s=s,
+        a=a,
+        phi=phi,
+        N0=N0,
+        I=I,
+        c_T=c_T,
+        c_a=c_a,
+        c_f=c_f,
+        sex_cost_scale=sex_cost_scale,
     )
     if T < 1:
         raise ValueError(f"模拟年数 T 必须 >= 1: {T}")
+    if phi > 0.0 and Kc is None:
+        raise ValueError("启用限制投喂（φ > 0）时必须提供容纳量参数 Kc")
 
     years = np.arange(T + 1, dtype=int)
     K = np.zeros(T + 1, dtype=float)
@@ -398,7 +439,8 @@ def simulate(
         annual_neutered[t] = s * A[t]
         annual_adopted[t] = a * K[t]
         annual_cost[t] = (
-            c_T * annual_neutered[t] + c_a * annual_adopted[t] + c_f * phi
+            sex_cost_scale * (c_T * annual_neutered[t] + c_a * annual_adopted[t])
+            + c_f * phi
         )
 
         K[t + 1] = F * (1.0 - s) * A[t]

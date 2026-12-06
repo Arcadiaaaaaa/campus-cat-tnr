@@ -3,3 +3,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .DS_Store
+outputs/
+*.pptx
+~$*.pptx
+*.docx
+~$*.docx
+build_ppt.py
+tests/test_ppt_manifest.py
